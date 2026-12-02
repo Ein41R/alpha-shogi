@@ -1,0 +1,482 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{longtable}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{amsmath}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+\usepackage{listings}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\lstset{basicstyle=\ttfamily\small,breaklines=true,frame=single,
+        rulecolor=\color{gray!35},backgroundcolor=\color{gray!5}}
+
+\title{A Technical Review of the Alpha-Shogi Prototype\\
+\large Architecture, Training Dynamics, and a Path to Scientific Validation}
+\author{Codebase Assessment}
+\date{19 November 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This report assesses a small experimental Shogi-learning codebase built around
+\texttt{cshogi}, a PackedSfenValue dataset, and a PyTorch policy network. The
+project has three useful foundations: it decodes board positions and moves,
+converts legal moves into a model-compatible action representation, and exposes
+training telemetry. However, it is currently closer to a research scaffold than
+a reproducible learning system. The central concerns are that the packed 32-byte
+board representation is fed to a linear projection without structured Shogi
+features, the training objective is implemented as REINFORCE even though the
+recorded expert move could support supervised learning, action and result
+significance are not validated statistically, and several execution paths contain
+confirmed correctness or reliability defects. The report distinguishes observed
+facts from hypotheses and proposes an incremental evaluation plan.
+\end{abstract}
+
+\section{Scope and Evidence}
+The assessment considers the Python sources in the repository, the local
+PackedSfenValue file, the project virtual environment, and a syntax check. It does
+not claim the result of a completed training run. The available binary is
+approximately 289.6 MB and is ignored by Git. The project virtual environment
+contains PyTorch 2.14.1 and \texttt{cshogi}; it does not have an NVIDIA device
+available, so performance and GPU numerical behavior were not measured.
+
+The evidence is divided into severity classes:
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{Definite:} directly supported by source or execution.
+  \item \textbf{Strong concern:} supported by code structure and a known
+  methodological consequence, but not yet observed as a runtime failure.
+  \item \textbf{Research question:} requires an experiment to resolve.
+\end{itemize}
+
+\section{System Summary}
+A PackedSfenValue record contains a 32-byte packed SFEN field, score, move,
+game ply, game result, and padding. The parser uses NumPy structured data and
+\texttt{cshogi} to restore a board and convert a packed move to USI notation.
+Training iterates positions, obtains the board position from packed SFEN,
+converts it to a Float32 NumPy-backed tensor, and queries the policy network.
+
+The network in \texttt{model/alphaShogi.py} has the following shape:
+\[
+[1,32]\rightarrow[1,128]\rightarrow[1,128]
+\rightarrow[1,14256]\rightarrow[88,81,2].
+\]
+The first and second dimensions of the output are interpreted as source-square
+and destination-square indices, and the last dimension is promotion versus
+non-promotion. Because the first axis of the Shogi move encoding is described
+as 88 rather than 81, the implementation has a deliberately larger source
+dimension to accommodate drop-move encoding. This needs verification against
+cshogi's exact drop indices, but at least the scheme is plausible: ordinary
+moves use board squares as sources, while drops use piece-kind encodings.
+
+The action mask sets illegal tensor entries to negative infinity. Sampling uses
+PyTorch's \texttt{Categorical}; REINFORCE scales the sampled log probability
+by a baseline-subtracted Hamming reward. The Hamming distance compares only
+the lower 15 move bits and excludes metadata.
+
+\section{Architecture Assessment}
+
+\subsection{The input representation is ambiguous}
+The packed SFEN bytes are passed unchanged as 32 floating-point values:
+\begin{lstlisting}[language=Python]
+sfen_tensor = torch.as_tensor(packed_sfen,
+                             dtype=torch.float32,
+                             device=device).unsqueeze(0)
+\end{lstlisting}
+The network then applies LayerNorm and a linear projection. This is unusual for
+several reasons:
+\begin{enumerate}[leftmargin=1.5em]
+  \item A packed board is not a learned feature representation. Raw byte values
+  combine board bits, file/rank structure, and side-to-move fields into scalar
+  magnitudes that a linear layer must discover.
+  \item The first 32 entries are NumPy \texttt{uint8} values cast to Float32.
+  The model learns based on byte magnitudes rather than semantic Shogi content.
+  \item There is no indication of which packed-SFEN variant \texttt{cshogi}
+  expects or which 32 bytes correspond to pieces, hands, or side to move.
+  \item This representation must be invariant to player orientation? In the
+  present implementation no explicit color-flipping or side-relative board
+  encoding is visible.
+\end{enumerate}
+
+\textbf{Proposal.} Build an explicit tensor with one plane per piece type and
+side, plus a piece-in-hand plane for each capturable kind. A conventional layout
+is $M\times9\times9$ plus side-to-move and repetition-state planes. Train this
+representation in a first baseline and compare it against packed-SFEN input.
+Do not add attention or residual networks until the base representation and
+objective have been validated.
+
+\textbf{Questions to ponder.} What information does the packed field actually
+encode? Is the packed byte order stable across \texttt{cshogi} versions? What
+would happen if the position were transformed by mirroring? How would a human
+board description differ from a 32-byte vector in the minimum information it
+needs to preserve?
+
+\subsection{The network is structurally underpowered}
+The MLP has no spatial inductive bias: it processes a 32-element vector and
+produces one global 128-element feature. Shogi board geometry and piece attacks
+may be learned, but a convolutional or transformer encoder can represent board
+relationships much more directly. The 14,256 output neurons are also a high
+support: the policy is expected to emit 88 source indices, 81 destination
+indices, and 2 promotion choices.
+
+The \texttt{ponder} and \texttt{expand} layers are named as concepts rather than
+as an architecture. Without skip connections, nonlinear residual blocks, or
+separate policy/value heads, this prototype is highly speculative.
+
+\textbf{Proposal.} Establish three baselines: (1) a legal-move frequency prior,
+(2) a flat MLP trained by cross-entropy, and (3) a small convolutional policy
+network. Use the same data split and metrics for all three. Only then introduce
+attention or MCTS.
+
+\subsection{Masking is useful but must be tested independently}
+Legal moves are converted to $(from,to,promotion)$ triples and compared to the
+mask tensor. This is an important guard because the model has illegal outputs.
+However, code that masks tensor entries has no unit tests. It can silently fail
+for drop encoding or promotion indexing. The code also masks from-squares above
+87 and destinations above 80, but the exact cshogi action mapping is not
+established by tests in this repository.
+
+\textbf{Proposal.} Add property tests that generate all cshogi legal moves from
+many opening, middlegame, and endgame positions, then verify that every move maps
+to exactly one mask index and that no legal move is masked. Add a reverse check
+for sampled indices to verify that \texttt{indexToMove} produces the original
+cshogi move.
+
+\section{Training Objective and Dynamics}
+
+\subsection{The method is REINFORCE, not AlphaZero-style reinforcement learning}
+The objective
+\[
+L = -A_t\log\pi_\theta(a_t\mid s_t),
+\qquad A_t=d(a_t,a^*)-\bar d
+\]
+uses a sample $a_t$, an EMA baseline, and a Hamming distance to an expert move.
+This is not a complete policy-gradient or reinforcement-learning system:
+\begin{itemize}[leftmargin=1.5em]
+  \item There is no environment step, episode, terminal reward, or game search.
+  \item It does not learn from which move wins a game; it learns to minimize a
+  distance to a teacher move.
+  \item The Hamming distance is a surrogate reward. It is not known to correlate
+  with move quality or game outcome.
+  \item The EMA baseline is order-dependent and may not reduce variance enough.
+\end{itemize}
+
+The sign in the code is also worth careful review. The policy-loss expression is
+$A\log\pi(a)$, but standard policy-gradient implementations minimize
+$-A\log\pi(a)$. In PyTorch the optimizer minimizes this expression. If $A$ is
+positive, the code can increase probability because it directly minimizes
+$A\log p$, whereas for a proper advantage, larger probability is favored by
+minimizing $-A\log p$. This sign relationship has been obscured by the comment
+and should be stated explicitly. It is also a good design exercise: derive the
+gradient
+\[
+\nabla J=-A\nabla\log\pi(a)
+\]
+under gradient-ascent notation and compare it with the implementation.
+
+The sign convention is therefore a \textbf{strong concern}. The baseline and
+advantage sign must be frozen by a named convention and checked by a gradient
+check or tiny synthetic test before further training.
+
+\subsection{The loss does not encode a move-quality prior}
+Hamming distance over the 15-bit move value rewards syntactically close moves.
+This can be misleading. Two moves differing in only one bit may have unrelated
+geometries, while complete source or destination errors may receive the same
+penalty. The mask already gives every legal action, so supervised cross-entropy
+is much more direct for expert-move prediction:
+\[
+L_{CE}=-\log\pi(a^*\mid s).
+\]
+
+\textbf{Proposal.} Train cross-entropy first. Record exact move accuracy,
+legal-move rank, top-$k$ accuracy, and mean Hamming distance. Reintroduce
+REINFORCE only after a verifiable transition to self-play or offline policy
+optimization.
+
+\subsection{Sampling one move wastes evaluator information}
+One \texttt{Categorical} sample is used per position. The code comments propose
+sampling several moves and evaluating advantages, but the current implementation
+cannot estimate policy quality efficiently. It also ignores the expert move in
+backpropagation except as a distance to a sampled move.
+
+\textbf{Proposal.} For supervised training, use the expert index and no
+sampling. For policy-gradient experiments, sample $N$ legal moves with a
+common baseline, use a return or critic, and average the gradient. Better
+statistical baselines include the scalar mean move distance in a batch and a
+learned value head.
+
+\subsection{No train/validation split or model selection protocol exists}
+Files are loaded in directory order. Each position appears once per epoch. There
+is no held-out file, no seed schedule, no checkpointing, no early stopping, and
+no ranking of models against a reference engine. The learning curve is displayed,
+but it is not compared against a baseline.
+
+\textbf{Proposal.} Partition games before splitting positions, so positions from
+one game cannot leak across train and validation sets. Save the optimizer and
+scheduler state. Record seeds, dataset revision, package versions, and hardware.
+Evaluate fixed positions from held-out games and against a fixed-strength
+cshogi engine or baseline policy.
+
+\subsection{Data loading is unscaled and poorly ordered}
+A file of 289.6 MB is loaded with \texttt{np.fromfile} and processed record by
+record. The loop performs a board conversion, tensor allocation, forward pass,
+mask construction, and backward pass for every position. It also creates fresh
+Matplotlib figures at reporting intervals.
+
+At one billion advertised positions, the current epoch is not practically
+manageable. The loop must use batches, buffered tensors, persistent workers,
+and a DataLoader or memory-mapped iterator. Loading a full NumPy array can also
+consume large memory and requires a complete parse of every file.
+
+\textbf{Proposal.} Stream fixed-size batches using NumPy memory views or a
+custom iterator. Move legal-move masks into a precomputed cache keyed by
+board-state features where possible. Add a throughput metric for positions per
+second and normalize losses over batch size.
+
+\subsection{The baseline and replay state are unsuitable for game learning}
+The scalar baseline is EMA of Hamming distance. It has no state information, no
+cross-episode structure, and no game outcome. It is not a true value function.
+The variable is initialized to zero, and no warmup or batch aggregation is used.
+
+\textbf{Proposal.} Replace the scalar baseline with a position-conditioned value
+head if offline reinforcement learning is required. Initially use a supervised
+value label from game result. However, cross-position game result is a sparse
+and possibly biased target, so it should be reported separately from policy
+accuracy.
+
+\section{Numerical and Software Reliability}
+
+\subsection{Definite syntax failure}
+\texttt{test1\_enc.py} contains an empty \texttt{main} function and has no
+indented body. An execution or compile-all check reports:
+\begin{lstlisting}
+IndentationError: expected an indented block after function definition
+\end{lstlisting}
+This file is itself syntactically invalid. It should either become a meaningful
+test or be renamed to a regular module without a placeholder.
+
+\subsection{Float16 configuration is inconsistent}
+The README warns that line 49 of the model uses \texttt{x.half()}, while the
+current model instead casts input and stores a Float16 class attribute. The
+training loop forces all parameters to Float32 and imports an unused dtype
+value. The configuration is thus not self-consistent. The README is stale with
+respect to the exact line and operation.
+
+Mixed precision is not enabled by the current training loop despite a
+\texttt{ctx} autocast context existing in \texttt{torchConfig.py}. The
+commented dtype mapping leaves dead configuration. A user can reasonably assume
+that dtype switching is active when it is not.
+
+\textbf{Proposal.} Define one canonical configuration such that the model,
+input tensors, and optimizer use a documented dtype. Add a startup assertion
+that parameters and activations match the expected dtype. If mixed precision is
+used, use \texttt{GradScaler} for older CUDA or test native mixed precision on
+supported hardware.
+
+\subsection{A known variable shadowing issue is present}
+Several names obscure built-ins or state:
+\begin{itemize}[leftmargin=1.5em]
+  \item \texttt{max} is used as a function variable in \texttt{sampleByStd},
+  even though the function does not complete.
+  \item \texttt{move} is reused for board moves and loop variables.
+  \item \texttt{dtype} is imported but unused in training.
+  \item \texttt{model}, \texttt{parser}, \texttt{board}, and \texttt{baseline}
+  are broadly scoped globals/local variables without a state container.
+\end{itemize}
+
+The incomplete \texttt{sampleByStd} function neither returns a result nor
+implements \texttt{\texttt{return}}. Its presence may confuse users about intended
+sampling behavior.
+
+\subsection{Logging and error handling are ad hoc}
+The logger is small and useful for terminal output, but it lacks timestamps,
+file/line context, structured fields, and output redirection. Calling
+\texttt{os.system('clear')} is platform-specific and makes program output hard
+to capture. The exception handling does not distinguish corrupted data, CUDA
+OOM, and model failure.
+
+\textbf{Proposal.} Use Python's standard logging module or structured logging,
+and add progress, exception, and checkpoint output to files. Remove shell
+cleanup from library code.
+
+\subsection{Tests and packaging are absent}
+The repository has no test suite, dependency declaration, or CI workflow.
+\texttt{test1\_enc.py} is not a test; it is a syntax-invalid placeholder.
+There is no pinned environment, package metadata, or deterministic command for
+training. This prevents reproduction.
+
+\textbf{Proposal.} Create a \texttt{pyproject.toml}, declare \texttt{torch},
+\texttt{cshogi}, NumPy, and Matplotlib, and add \texttt{pytest}. The minimum tests
+should cover:
+\begin{enumerate}[leftmargin=1.5em]
+  \item Packed record parsing and move decoding.
+  \item Mask completeness for at least 1,000 diverse positions.
+  \item Cshogi move conversion round trips.
+  \item Batch shape and dtype.
+  \item Supervised loss, exact move accuracy, and gradient flow.
+  \item Policy gradient sign on a one-token toy problem.
+\end{enumerate}
+
+\section{Move Encoding Review}
+
+The documented move layout
+\[
+\texttt{move} = (from \ll 7)\mid to\mid (promote\ll14)
+\]
+matches the low action bits described in comments and the Hamming mask
+\texttt{0x7FFF}. The formatter strips cshogi metadata above bit 14 before
+matching moves. This is important and likely necessary.
+
+One concern is the first action dimension. The comment calls it 88, where the
+board destination is 81. The source side may include 7 drop-piece encodings.
+If so, these are not 88 independent source squares. They must be mapped according
+to cshogi's drop convention and never set to a board position such as square 81.
+The mask code assumes no batch dimension issues by reshaping all tensors to
+$[-1,88,81,2]$. This should work for a batch if its entries are all shaped
+correctly, despite the explicit comment that batching is unsupported.
+
+The generate function also calls \texttt{torch.softmax} with only \texttt{dim=-1}
+(promotion dimension), not across all 88$\times$81$\times$2 actions. That makes
+it normalize two promotion values per source/destination but leaves probabilities
+that sum across all actions if flattened. It would produce a maximum correctly,
+but it is not a full categorical distribution unless all actions are normalized
+by the outer flatten dimension.
+
+\textbf{Proposal.} Implement a single authoritative API:
+\begin{lstlisting}[language=Python]
+move_to_index(move) -> int
+index_to_move(index) -> cshogi move
+legal_move_mask(board) -> torch.Tensor
+\end{lstlisting}
+Test bijectivity and legal mask coverage as invariants.
+
+\section{Observed and Likely Runtime Failure Points}
+
+\begin{longtable}{>{\bfseries}p{0.18\linewidth}p{0.27\linewidth}p{0.43\linewidth}}
+\toprule
+{Issue} & {Evidence} & {Effect and remedy}\\
+\midrule
+Syntax failure & \texttt{compileall} fails on test1\_enc.py & Blocks repository-wide syntax validation. Add a test or remove placeholder.\\
+Incomplete policy helper & \texttt{sampleByStd} has no implementation or return & Any intended import or future use breaks. Remove or finish and test.\\
+Policy sign & Hamming advantage is used as $A\log\pi(a)$ & May increase or decrease probability in the opposite direction intended. Derive sign, write a toy test.\\
+Packed SFEN input & Raw 32-byte vector to linear layer & Cannot express board semantics cleanly. Decode to 9$\times$9 planes and hands.\\
+No output normalization & Generate softmax is promotion-local & Full-policy consumers need flatten-level softmax over all legal actions.\\
+Dead/unused configuration & \texttt{dtype}, \texttt{ctx}, and ptdtype are unused & Configuration drift. Centralize and validate dtype.\\
+No repeat handling & Repetition and prior moves are absent & The model cannot learn draw repetition or history-sensitive decisions.\\
+No held-out protocol & Directory-order iteration and 100 epochs & High risk of overfitting and misleading loss curves. Group splits by game.\\
+No checkpoints & Training state is not serialized & Interrupted runs lose progress. Save model, optimizer, RNG state, and metrics.\\
+No dependencies & No packaging or environment specification & Reproduction depends on undocumented setup. Pin and declare dependencies.\\
+Data scale & 289.6 MB is one local file & Full-batch loading is inefficient. Build a streaming batched iterator.\\
+Scalar baseline & EMA tracks mean Hamming distance & No state-conditioned advantage. Use supervised CE or a critic/value head.\\
+\end{longtable}
+
+\section{Priority Implementation Plan}
+
+\subsection*{Phase 1: Make the repository executable}
+\begin{enumerate}[leftmargin=1.5em]
+  \item Repair or remove \texttt{test1\_enc.py}.
+  \item Add \texttt{pytest}, dependency declarations, and a small fixture set.
+  \item Establish move-index bijection and legal-mask invariants.
+  \item Define one canonical dtype and device policy.
+  \item Split data by game and report train/validation metrics.
+\end{enumerate}
+
+\subsection*{Phase 2: Establish a supervised baseline}
+\begin{enumerate}[leftmargin=1.5em]
+  \item Convert positions to explicit board, hand, and side-to-move planes.
+  \item Train cross-entropy over legal moves with batch size and AdamW.
+  \item Report exact move accuracy, top-$k$, legal rank, Hamming distance,
+  Brier-like calibration, and engine disagreement.
+  \item Compare against a uniform legal policy and a move-frequency prior.
+\end{enumerate}
+
+\subsection*{Phase 3: Add value and search only after policy reliability}
+\begin{enumerate}[leftmargin=1.5em]
+  \item Add a separate value head trained on game result or Monte Carlo return.
+  \item Implement MCTS or batched self-play only with deterministic replay and
+  checkpointing.
+  \item Compare policies before and after search at fixed compute budgets.
+  \item Include Elo, win rate, draw rate, and statistical confidence intervals
+  across independently seeded runs.
+\end{enumerate}
+
+\section{Scientifically Useful Metrics}
+A professional training report should not only show loss. It should include:
+\begin{itemize}[leftmargin=1.5em]
+  \item Exact expert-move accuracy and top-$k$ legal accuracy.
+  \item Mean reciprocal rank of the expert move among legal moves.
+  \item Cross-entropy loss and calibration error.
+  \item Per-phase accuracy by game ply and piece-in-hand complexity.
+  \item Move-distance distribution, not only a mean.
+  \item Legal-move coverage and invalid move rate.
+  \item Throughput, total positions, wall time, and GPU memory.
+  \item Win/draw/loss versus a fixed engine baseline.
+  \item Elo or Bradley--Terry estimates with repeated seeds and confidence intervals.
+  \item Training curves for held-out games rather than positions from the training set.
+\end{itemize}
+
+\section{Critical Questions for the Learner}
+\begin{enumerate}[leftmargin=1.5em]
+  \item Is the goal to imitate YaneuraOu data, estimate position quality, or
+  discover stronger play through self-play? These require different losses.
+  \item Why should Hamming distance to a recorded move be interpreted as reward?
+  Is it a proxy for correctness, or merely a compact encoding metric?
+  \item What should the policy maximize: probability of the expert action, game
+  outcome, or a regularized combination of both?
+  \item What board features are semantically necessary, and which can be learned?
+  \item What is the smallest experiment that would disprove the packed-SFEN
+  representation? A flat MLP cross-entropy baseline can serve this purpose.
+  \item Which part of the action space must be discrete: source, destination, and
+  promotion, or one move-ID dimension?
+  \item How should drops be represented and masked without violating cshogi's
+  indexing convention?
+  \item Is 100 epochs reasonable if one record is 40 bytes and one file has
+  potentially billions of positions? What is the true record count and file format?
+  \item Is the scalar 0.95 EMA baseline useful, or does it merely stabilize a
+  noisy Hamming estimate? A state-conditioned value estimate may answer that.
+  \item What evidence would distinguish failed learning from an inappropriate
+  representation, objective, or mask?
+\end{enumerate}
+
+\section{Conclusion}
+The codebase is a credible beginning but should not yet be described as an
+AlphaZero or AlphaShogi implementation. Its strongest idea is the direct
+integration of cshogi legal moves with a finite action mask. Its weakest area is
+methodological: raw packed SFEN is used as a dense feature vector, REINFORCE
+learning is applied to expert moves without a verified objective sign, and
+training lacks held-out validation, repeats, checkpoints, tests, and engine
+comparison.
+
+The highest-value next step is not another 100-epoch experiment. It is to fix
+syntax and action encoding, add a held-out split and tests, replace the raw
+input with a semantic board tensor, and establish cross-entropy policy accuracy
+as a baseline. Once that baseline is reproducible and calibrated, policy
+optimization or MCTS can be introduced with a clear scientific motivation.
+
+\appendix
+\section{Files Reviewed}
+\small
+\begin{tabular}{p{0.28\linewidth}p{0.64\linewidth}}
+\toprule
+File & Role in the assessment\\
+\midrule
+\texttt{train.py} & Training loop, REINFORCE objective, metrics, plotting\\
+\texttt{model/alphaShogi.py} & Policy architecture and move generation\\
+\texttt{util/formatter.py} & Move representation and legal-action mask\\
+\texttt{util/sfenParser.py} & Packed SFEN NumPy layout and cshogi decoding\\
+\texttt{util/visualize\_positions.py} & Board, hand, and SVG visualization\\
+\texttt{main.py} & Data inspection entry point\\
+\texttt{test1\_enc.py} & Placeholder test module; definite syntax failure\\
+\texttt{config/*.py} & Model, training, Torch, and logging configuration\\
+\texttt{README.md} & Project goals and known dtype warning\\
+\bottomrule
+\end{tabular}
+
+\end{document}
