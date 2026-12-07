@@ -83,7 +83,9 @@ def bitwise_loss(src_int, tgt_int) -> int:
     return ((int(src_int) & action_mask) ^ (int(tgt_int) & action_mask)).bit_count()
 
 if __name__ == "__main__":
-    configure_logger("INFO")
+    logmode = "DEBUG"  # "INFO" or "DEBUG" or ukuk
+    configure_logger(logmode)
+    print(f"\x1b[38;5;196m LOGGER SET TO LOGMODE [\033[0m{logmode}\x1b[38;5;196m] \033[0m")
 
     # Keep master parameters in float32. AdamW updates to float16 parameters can
     # overflow/underflow and turn the policy logits into NaN or infinity.
@@ -120,6 +122,8 @@ if __name__ == "__main__":
                 exact_move_count = 0
 
                 for index, entry in enumerate(parsefile):
+                    logger.DEBUG(f"Epoch {epoch + 1}/{EPOCHS} | {filename} | record {index + 1}/{record_count}")
+
                     packed_sfen = entry["sfen"]
                     board.set_psfen(packed_sfen)
                     target_move = int(board.move_from_psv(int(entry["move"])))
