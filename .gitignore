@@ -10,3 +10,7 @@
 __pycache__/
 *.pyc
 venv/
+
+# Training Data Source
+*.source.*
+training_plots
