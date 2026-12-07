@@ -34,7 +34,7 @@ torch.backends.cudnn.allow_tf32 = True  # allow tf32 on cudnn
 logger.INFO(f"Using device: {device} with dtype {dtype}")
 
 
-INPUT_FILEPATH = "data/"
+INPUT_FILEPATH = "data/slices/"
 PLOT_FILEPATH = "training_plots/training_loss.png"
 
 def sampleByStd(probs: torch.Tensor) -> list[int]:
