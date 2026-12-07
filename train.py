@@ -116,7 +116,7 @@ if __name__ == "__main__":
                 record_count = len(parsefile)
                 # Cap progress output at about 20 updates per file, while still
                 # respecting LOG_FREQ for smaller files.
-                report_every = max(1, LOG_FREQ, (record_count + 19) // 20)
+                report_every = max(1, LOG_FREQ, (record_count + 19) // 5)
                 interval_count = 0
                 interval_policy_loss = 0.0
                 exact_move_count = 0
