@@ -9,6 +9,7 @@ sfen, move, score, ply, result
 
 import numpy as np
 import cshogi
+from pathlib import Path
 
 PackedSfenValue_dtype = np.dtype(
     [
@@ -26,17 +27,16 @@ class Parser():
         self.dtype = PackedSfenValue_dtype
 
     def parseFile(self, file_path):
+        """Memory-map a PackedSfenValue file instead of loading it all at once."""
         self.file_path = file_path
-        data = np.fromfile(self.file_path, dtype=PackedSfenValue_dtype)
-        return data
+        return np.memmap(file_path, dtype=PackedSfenValue_dtype, mode="r")
 
     def parseDir(self, dir_path):
-        self.dir_path = dir_path
-        data_list = []
-        for file in self.dir_path.glob("*.bin"):
-            data = np.fromfile(file, dtype=PackedSfenValue_dtype)
-            data_list.append(data)
-        return np.concatenate(data_list)
+        self.dir_path = Path(dir_path)
+        files = sorted(self.dir_path.glob("*.bin"))
+        if not files:
+            raise FileNotFoundError(f"No PackedSfenValue .bin files in {self.dir_path}")
+        return np.concatenate([self.parseFile(file) for file in files])
 
     def decodeSfen(self, packed_sfen):
         board = cshogi.Board()
@@ -49,4 +49,4 @@ class Parser():
         move = board.move_from_psv(int(packed_move))
         return cshogi.move_to_usi(move)
 
-    
+

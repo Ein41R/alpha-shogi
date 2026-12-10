@@ -1,0 +1,2 @@
+# actual command line used during this run
+# pdftex -ini   -jobname=pdflatex -progname=pdflatex -translate-file=cp227.tcx *pdflatex.ini >&2 </dev/null
