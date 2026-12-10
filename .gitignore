@@ -12,3 +12,7 @@ __pycache__/
 venv/
 checkpoints/*.pt
 checkpoints/*.json
+
+# Training Data Source
+*.source.*
+training_plots

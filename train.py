@@ -15,6 +15,26 @@ from model.alphaShogi import alphaShogi
 from util.formatter import Formatter
 from util.logger import configure_logger, logger
 from util.sfenParser import Parser
+from util.logger import configure_logger
+from util.logger import logger
+
+from model.alphaShogi import alphaShogi, alphaShogiConfig
+import os
+
+
+torch.manual_seed(42)
+torch.backends.cuda.matmul.allow_tf32 = True  # allow tf32 on matmul
+torch.backends.cudnn.allow_tf32 = True  # allow tf32 on cudnn
+logger.INFO(f"Using device: {device} with dtype {dtype}")
+
+
+INPUT_FILEPATH = "data/slices/"
+PLOT_FILEPATH = "training_plots/training_loss.png"
+
+def sampleByStd(probs: torch.Tensor) -> list[int]:
+    """
+    Sample from probabilities by standard deviation of the legal-action probabilities.
+    returns list of indecies
 
 
 def build_batch(records, indices, board, device):
@@ -25,74 +45,10 @@ def build_batch(records, indices, board, device):
         (len(indices), Formatter.N_ACTIONS), dtype=torch.bool, device=device
     )
 
-    for row, record_index in enumerate(indices):
-        record = records[int(record_index)]
-        packed_sfens[row] = record["sfen"]
-        board.set_psfen(record["sfen"])
-        target_move = int(board.move_from_psv(int(record["move"])))
-        target = Formatter.move_to_index(target_move)
-        legal_indices = Formatter.legal_action_indices(board)
-        if target not in legal_indices:
-            raise ValueError(
-                f"Teacher move is not legal at dataset record {record_index}: "
-                f"{cshogi.move_to_usi(target_move)}"
-            )
-        targets[row] = target
-        legal_mask[row, legal_indices] = True
-
-    features = torch.as_tensor(packed_sfens, dtype=torch.long, device=device)
-    target_tensor = torch.as_tensor(targets, dtype=torch.long, device=device)
-    return features, target_tensor, legal_mask
-
-
-@torch.no_grad()
-def evaluate(model, records, indices, batch_size, board, device):
-    model.eval()
-    total_loss = 0.0
-    correct = 0
-    seen = 0
-    for start in range(0, len(indices), batch_size):
-        batch_indices = indices[start : start + batch_size]
-        features, targets, legal_mask = build_batch(records, batch_indices, board, device)
-        logits = model(features).masked_fill(~legal_mask, -torch.inf)
-        total_loss += F.cross_entropy(logits, targets, reduction="sum").item()
-        correct += int((logits.argmax(dim=-1) == targets).sum().item())
-        seen += len(batch_indices)
-    return total_loss / max(seen, 1), correct / max(seen, 1)
-
-
-def train(args):
-    configure_logger("INFO")
-    torch.manual_seed(args.seed)
-    np.random.seed(args.seed)
-    logger.INFO(f"Device: {device}")
-
-    data_path = Path(args.data)
-    files = [data_path] if data_path.is_file() else sorted(data_path.glob("*.bin"))
-    if not files:
-        raise FileNotFoundError(f"No PackedSfenValue .bin files found at {data_path}")
-    records = Parser().parseFile(files[0])
-    if len(records) < 2:
-        raise ValueError(f"Need at least two records in {files[0]}")
-
-    record_count = min(len(records), args.limit_records) if args.limit_records else len(records)
-    rng = np.random.default_rng(args.seed)
-    selected = rng.permutation(len(records))[:record_count]
-    rng.shuffle(selected)
-    validation_count = max(1, int(record_count * args.validation_fraction))
-    validation_indices = selected[:validation_count]
-    training_indices = selected[validation_count:]
-    if len(training_indices) == 0:
-        raise ValueError("The selected dataset is too small for the validation split")
-
-    model = alphaShogi(alphaShogiConfig()).to(device)
-    optimizer = torch.optim.AdamW(
-        model.parameters(), lr=args.learning_rate, weight_decay=args.weight_decay
-    )
-    board = cshogi.Board()
-    output_path = Path(args.output)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    best_validation_loss = float("inf")
+if __name__ == "__main__":
+    logmode = "DEBUG"  # "INFO" or "DEBUG" or ukuk
+    configure_logger(logmode)
+    print(f"\x1b[38;5;196m LOGGER SET TO LOGMODE [\033[0m{logmode}\x1b[38;5;196m] \033[0m")
 
     logger.INFO(
         f"Dataset: {files[0]} | train={len(training_indices)} "
