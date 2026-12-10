@@ -1,0 +1,186 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage[hidelinks]{hyperref}
+
+\title{From Prototype to Runnable Policy: Repairing an\\
+Alpha-Shogi Learning Pipeline}
+\author{Engineering Report}
+\date{2 December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This paper describes a repair and baseline redesign of a small Shogi policy
+project built with PyTorch and \texttt{cshogi}. The original program parsed
+YaneuraOu PackedSfenValue records and constructed legal-move masks, but it did
+not provide a reproducible training-to-inference workflow. Its training loop
+sampled a move and optimized a bitwise-distance policy-gradient surrogate even
+though the dataset supplies the expert action directly. The replacement is a
+supervised policy model with explicit move indexing, per-position legal-action
+masks, a deterministic validation split, best-checkpoint saving, and an
+inference command. A three-epoch run on 4,096 sampled positions completed on
+CPU. The best validation top-1 accuracy was 7.58\% on 409 held-out positions;
+this small run demonstrates an operational learning pipeline, not competitive
+Shogi strength.
+\end{abstract}
+
+\section{Motivation and Scope}
+
+The goal was to make the repository's existing dataset, model, trainer, and
+play command form one working path. The available binary file contains
+7,240,673 records in the PackedSfenValue layout. Each record stores 32 packed
+SFEN bytes, an evaluation score, a packed move, game ply, game result, and
+padding. The implementation uses \texttt{cshogi} to decode positions and
+teacher moves.
+
+The changes establish a modest supervised baseline. They do not add search,
+self-play, a value head, or claims about tournament strength. These would
+require separate experiments and evaluation against a reference engine.
+
+\section{Original Failure Modes}
+
+The code had useful components, including packed-position decoding, an
+88-by-81-by-2 action space, and legal-move masking. The main training loop,
+however, sampled one legal action per record and used its Hamming distance from
+the recorded move as a scalar cost. Although the sign of the original loss was
+consistent with minimizing that sampled cost, the objective discarded direct
+supervision: it never optimized the likelihood of the known expert action.
+Sampling also introduced avoidable variance, and Hamming distance over the
+packed move bits is not a calibrated measure of strategic quality.
+
+The original model applied a ReLU to its policy output, preventing negative
+logits and making the tensor a poor fit for categorical cross entropy. Its
+inference path normalized along the promotion axis rather than over all legal
+actions. The formatter did not expose a single documented, reversible flat
+action-index conversion shared across targets, masks, and predictions. The
+main program was a dataset visualization stub and depended on an environment
+variable for a path. Training also attempted to load and iterate through all
+available data without a validation protocol or a best-model checkpoint.
+
+\section{Methods}
+
+\subsection{Action representation}
+
+For source index $f\in[0,87]$, destination square $t\in[0,80]$, and promotion
+flag $p\in\{0,1\}$, the flat action index is
+\[
+  a(f,t,p)=2(81f+t)+p.
+\]
+The 88 source indices cover board squares and the seven drop-piece source
+indices used by \texttt{cshogi}. The output size is therefore
+$88\cdot81\cdot2=14{,}256$. Captured-piece metadata is discarded when decoding
+a packed move; source, destination, and promotion bits determine the policy
+action. The inverse mapping reconstructs the cshogi move ID.
+
+For each position, the legal moves from \texttt{cshogi} are transformed into
+indices by the same function. The target action is checked for membership in
+that legal set before it contributes to training. Illegal logits are set to
+$-\infty$, ensuring that both the loss and the selected move use only legal
+actions.
+
+\subsection{Policy network}
+
+The packed SFEN is discrete, so its 32 bytes are passed as integer token IDs
+rather than normalized as continuous magnitudes. Each byte is embedded in 16
+dimensions. The resulting 512 values pass through a 128-unit linear layer,
+layer normalization, GELU, dropout, a second 128-unit GELU layer, and a linear
+policy head. The policy head returns unrestricted logits; it does not apply
+ReLU or softmax. This is intentionally a compact baseline and does not encode
+the spatial board structure as a convolutional network would.
+
+\subsection{Objective and optimization}
+
+For position $s_i$, expert action $a_i^*$, legal action set $\mathcal{A}(s_i)$,
+and logits $z_\theta(s_i,a)$, the per-position loss is
+\[
+  \ell_i(\theta)=-\log
+  \frac{\exp z_\theta(s_i,a_i^*)}
+       {\sum_{a\in\mathcal{A}(s_i)}\exp z_\theta(s_i,a)}.
+\]
+The batch loss is the mean of $\ell_i$. AdamW is used with gradient norm
+clipping at 1.0. There is no sampled action or reward estimator in this
+supervised baseline.
+
+\subsection{Data and evaluation protocol}
+
+The parser memory-maps binary records. Training uses a reproducible random
+sample of records and reserves a random 10\% for validation. For the reported
+run, a fixed seed selected 4,096 records: 3,687 for training and 409 for
+validation. Metrics are teacher-move top-1 accuracy among legal actions and
+masked cross entropy. The checkpoint with the lowest validation loss is saved.
+These metrics measure imitation of this dataset's recorded move, not playing
+strength.
+
+\section{Results}
+
+Table~\ref{tab:run} reports the completed CPU training run using three epochs,
+batch size 128, learning rate $10^{-3}$, weight decay $10^{-4}$, and seed 42.
+
+\begin{table}[h]
+\centering
+\caption{Training and validation metrics for the sampled run.}
+\label{tab:run}
+\begin{tabular}{rrrrr}
+\toprule
+Epoch & Train loss & Train top-1 & Validation loss & Validation top-1 \\
+\midrule
+1 & 3.9804 & 8.462\% & 3.9543 & 7.579\% \\
+2 & 3.6462 & 11.418\% & 3.9581 & 9.780\% \\
+3 & 3.4351 & 15.243\% & 4.1333 & 9.535\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Validation accuracy peaked at epoch 2, while validation loss was lowest at
+epoch 1. By the configured checkpoint criterion, the saved model is the epoch
+1 model. The gap between decreasing training loss and increasing validation
+loss at epoch 3 is an early overfitting signal. The short run and 409-position
+validation set are too small for a stable performance estimate. The reported
+metrics should therefore be read as an execution and learning-curve check,
+not as a reliable estimate of generalization.
+
+The saved checkpoint was loaded by the inference command and queried on the
+standard initial board. It returned USI move \texttt{6i6h} from the set of 30
+legal moves. This verifies the model-to-move path and legal masking for one
+position; it does not establish playing strength.
+
+\section{Reproducibility and Use}
+
+From the repository root, a small demonstration run is:
+\begin{verbatim}
+python train.py --limit-records 4096 --epochs 3 --batch-size 128
+python main.py
+\end{verbatim}
+Training writes \texttt{checkpoints/alpha\_shogi.pt} and a JSON run summary.
+The number of sampled records can be raised with \texttt{--limit-records};
+zero selects all available records. A position can be supplied to inference
+with \texttt{--sfen '...'}.
+
+\section{Limitations and Next Experiments}
+
+The input remains packed bytes rather than explicit piece planes, so the model
+has no direct spatial inductive bias. The random position split may also place
+positions from the same game or opening in both subsets, making validation
+optimistic for new games. Future work should split by game or source file,
+compare against a legal-uniform baseline, track top-$k$ accuracy, and construct
+an explicit board representation. A stronger gameplay claim would require
+playing full games against fixed opponents with color-balanced matches and
+confidence intervals. Search and self-play should be introduced only after
+those baselines are reproducible.
+
+\section{Conclusion}
+
+The repaired repository now provides a complete and inspectable pipeline from
+PackedSfenValue records to a trained checkpoint and a legal USI move. The key
+methodological change is to use the expert action directly with masked
+cross-entropy, while making move indexing identical in training and inference.
+The measured run confirms that the software executes and learns on a held-out
+subset; substantially larger, game-separated evaluations remain necessary to
+assess policy quality.
+
+\end{document}
